@@ -1,5 +1,5 @@
 import type { Environment } from "@fence.dev/contracts";
-import { importJWK, jwtVerify } from "jose";
+import { decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 import { z } from "zod";
 
 // Ported from verification/src/services/passport-signature-verification.ts
@@ -23,6 +23,9 @@ import { z } from "zod";
 
 const ALGORITHM = "ES256";
 const ISSUER_KEY_FRAGMENT = "#issuer-key";
+// Other roles' fragments — a passport's kid must never select one of these
+// (a decision-key or status-key must not be accepted as a passport signer).
+const OTHER_ROLE_FRAGMENTS = ["#decision-key", "#status-key"];
 
 const DidDocumentSchema = z.object({
   verificationMethod: z.array(
@@ -56,6 +59,7 @@ export async function resolveDidWebVerificationMethod(
   fragment: string,
   fetchImpl: typeof fetch = fetch,
   timeoutMs?: number,
+  kid?: string,
 ): Promise<Record<string, unknown> | null> {
   const url = `https://${didWebHost(environment)}/.well-known/did.json`;
   const response =
@@ -72,15 +76,24 @@ export async function resolveDidWebVerificationMethod(
   const parsed = DidDocumentSchema.safeParse(body);
   if (!parsed.success) return null;
 
-  const method = parsed.data.verificationMethod.find((entry) => entry.id.endsWith(fragment));
+  const methods = parsed.data.verificationMethod;
+  // Rotation publishes several methods per role; unmatched kid falls back so old passports still verify.
+  const byKid =
+    kid === undefined || kid === ""
+      ? undefined
+      : methods.find(
+          (entry) => entry.id.endsWith(`#${kid}`) && !OTHER_ROLE_FRAGMENTS.some((other) => entry.id.endsWith(other)),
+        );
+  const method = byKid ?? methods.find((entry) => entry.id.endsWith(fragment));
   return method?.publicKeyJwk ?? null;
 }
 
 export async function resolveIssuerPublicKeyJwk(
   environment: Environment,
   fetchImpl: typeof fetch = fetch,
+  kid?: string,
 ): Promise<Record<string, unknown> | null> {
-  return resolveDidWebVerificationMethod(environment, ISSUER_KEY_FRAGMENT, fetchImpl);
+  return resolveDidWebVerificationMethod(environment, ISSUER_KEY_FRAGMENT, fetchImpl, undefined, kid);
 }
 
 // Fails closed on any failure whatsoever — network error, malformed
@@ -93,7 +106,8 @@ export async function verifyPassportSignature(
   fetchImpl: typeof fetch = fetch,
 ): Promise<boolean> {
   try {
-    const publicKeyJwk = await resolveIssuerPublicKeyJwk(environment, fetchImpl);
+    const { kid } = decodeProtectedHeader(credentialJwt);
+    const publicKeyJwk = await resolveIssuerPublicKeyJwk(environment, fetchImpl, kid);
     if (!publicKeyJwk) return false;
 
     const publicKey = await importJWK(publicKeyJwk, ALGORITHM);
