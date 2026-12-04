@@ -23,10 +23,6 @@ import { z } from "zod";
 
 const ALGORITHM = "ES256";
 const ISSUER_KEY_FRAGMENT = "#issuer-key";
-// Other roles' fragments — a passport's kid must never select one of these
-// (a decision-key or status-key must not be accepted as a passport signer).
-const OTHER_ROLE_FRAGMENTS = ["#decision-key", "#status-key"];
-
 const DidDocumentSchema = z.object({
   verificationMethod: z.array(
     z.object({
@@ -77,13 +73,10 @@ export async function resolveDidWebVerificationMethod(
   if (!parsed.success) return null;
 
   const methods = parsed.data.verificationMethod;
-  // Rotation publishes several methods per role; unmatched kid falls back so old passports still verify.
+  // A kid only counts inside the caller's own role namespace (e.g. "issuer-key-<suffix>"), so it can never select another role's key.
+  const roleNamespace = `${fragment.slice(1)}-`;
   const byKid =
-    kid === undefined || kid === ""
-      ? undefined
-      : methods.find(
-          (entry) => entry.id.endsWith(`#${kid}`) && !OTHER_ROLE_FRAGMENTS.some((other) => entry.id.endsWith(other)),
-        );
+    kid?.startsWith(roleNamespace) === true ? methods.find((entry) => entry.id.endsWith(`#${kid}`)) : undefined;
   const method = byKid ?? methods.find((entry) => entry.id.endsWith(fragment));
   return method?.publicKeyJwk ?? null;
 }
